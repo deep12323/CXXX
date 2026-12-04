@@ -72,3 +72,11 @@ jobs:
           git commit --amend -m "Build $GITHUB_SHA" || exit 0   # do not error if nothing to commit
           git push --force
 
+      - name: Purge jsDelivr CDN cache
+        run: |
+          for f in "$GITHUB_WORKSPACE/builds/repo.json" "$GITHUB_WORKSPACE/builds/CXXX.json" "$GITHUB_WORKSPACE/builds/plugins.json" "$GITHUB_WORKSPACE/builds/"*.cs3; do
+            [ -e "$f" ] || continue
+            curl -fsS "https://purge.jsdelivr.net/gh/$GITHUB_REPOSITORY@builds/$(basename "$f")" > /dev/null || true
+          done
+
+
