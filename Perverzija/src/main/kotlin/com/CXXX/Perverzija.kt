@@ -318,20 +318,34 @@ class Perverzija : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val response = app.get(data, interceptor = cfInterceptor)
+        val pageUrl = response.url
         val document = response.document
 
-        val iframes = (
-            document.select("div#player-embed iframe, iframe").mapNotNull { it.attr("src").takeIf { s -> s.isNotEmpty() } }
-        ).distinct()
+        val iframes = document.select("div#player-embed iframe, iframe")
+            .mapNotNull { el ->
+                val rawSrc = el.attr("src")
+                    .ifBlank { el.attr("data-src") }
+                    .ifBlank { el.attr("data-lazy-src") }
+                    .trim()
+                rawSrc.takeIf {
+                    it.isNotEmpty() &&
+                        !it.startsWith("about:", ignoreCase = true) &&
+                        !it.contains("discord.com/widget", ignoreCase = true)
+                }
+            }
+            .distinct()
 
         var found = false
+        val trackedCallback: (ExtractorLink) -> Unit = { link ->
+            found = true
+            callback(link)
+        }
+
         for (iframeUrl in iframes) {
             val cleanUrl = fixUrl(iframeUrl)
             if (cleanUrl.contains("xtremestream") || cleanUrl.contains("player/index.php")) {
-                Xtremestream().getUrl(cleanUrl, data, subtitleCallback, callback)
-                found = true
-            } else {
-                loadExtractor(cleanUrl, data, subtitleCallback, callback)
+                Xtremestream().getUrl(cleanUrl, pageUrl, subtitleCallback, trackedCallback)
+            } else if (loadExtractor(cleanUrl, pageUrl, subtitleCallback, trackedCallback)) {
                 found = true
             }
         }

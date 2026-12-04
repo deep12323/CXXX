@@ -1,23 +1,30 @@
 package com.CXXX
 
+import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorApi
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.USER_AGENT
 import org.jsoup.Jsoup
+import java.net.URI
+import java.net.URLEncoder
 
 open class Xtremestream : ExtractorApi() {
     override var name = "Xtremestream"
     override var mainUrl = "https://pervl4.xtremestream.xyz"
     override val requiresReferer = true
 
-    override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
         val cleanUrl = if (url.startsWith("//")) "https:$url" else url
-        val host = cleanUrl.substringAfter("://").substringBefore("/")
-
-        val html = try {
+        val response = try {
             app.get(
                 cleanUrl,
                 headers = mapOf(
@@ -25,122 +32,167 @@ open class Xtremestream : ExtractorApi() {
                     "Referer" to (referer ?: "https://tube.perverzija.com/"),
                     "User-Agent" to USER_AGENT
                 )
-            ).text
+            )
         } catch (e: Exception) {
             return
         }
 
+        val finalUrl = response.url
+        val host = runCatching { URI(finalUrl).host }.getOrNull()
+            ?: cleanUrl.substringAfter("://").substringBefore("/")
+        val html = response.text
+
         // 1. Modern XSFTK boot player extractor
-        val bootMatch = Regex("""XSFTK\.boot\(\s*["']([^"']+)["'],\s*["']([^"']+)["']""").find(html)
+        val bootMatch = Regex("""XSFTK\.boot\(\s*["']([^"']+)["']\s*,\s*["']([^"']+)["']""").find(html)
         if (bootMatch != null) {
             val videoId = bootMatch.groupValues[1]
             val vt = bootMatch.groupValues[2]
-
-            try {
-                val castSignUrl = "https://$host/player/proto_api.php?data=$videoId&op=castsign&vt=$vt"
-                val castToken = app.get(
-                    castSignUrl,
-                    headers = mapOf(
-                        "Referer" to cleanUrl,
-                        "X-XS-P" to "1",
-                        "User-Agent" to USER_AGENT
-                    )
-                ).text.trim()
-
-                if (castToken.isNotBlank() && !castToken.contains("error", ignoreCase = true) && !castToken.contains("403")) {
-                    val castMasterUrl = "https://$host/player/proto_api.php?data=$videoId&op=castmaster&vt=$vt&ct=$castToken"
-                    val masterRes = app.get(
-                        castMasterUrl,
-                        headers = mapOf(
-                            "Referer" to cleanUrl,
-                            "User-Agent" to USER_AGENT
-                        )
-                    ).text
-
-                    if (masterRes.contains("#EXT-X-STREAM-INF")) {
-                        val lines = masterRes.lines()
-                        var currentQuality: Int? = null
-
-                        for (line in lines) {
-                            val trimmed = line.trim()
-                            if (trimmed.startsWith("#EXT-X-STREAM-INF")) {
-                                val resMatch = Regex("""RESOLUTION=\d+x(\d+)""").find(trimmed)
-                                currentQuality = resMatch?.groupValues?.get(1)?.toIntOrNull()
-                            } else if (trimmed.startsWith("http") && currentQuality != null) {
-                                val qualityVal = currentQuality
-                                callback.invoke(
-                                    newExtractorLink(
-                                        source = name,
-                                        name = "$name ${qualityVal}p",
-                                        url = trimmed,
-                                        type = ExtractorLinkType.M3U8
-                                    ) {
-                                        this.quality = qualityVal
-                                        this.referer = cleanUrl
-                                        this.headers = mapOf(
-                                            "Referer" to cleanUrl,
-                                            "User-Agent" to USER_AGENT
-                                        )
-                                    }
-                                )
-                                currentQuality = null
-                            }
-                        }
-
-                        // Master auto stream
-                        callback.invoke(
-                            newExtractorLink(
-                                source = name,
-                                name = "$name Auto",
-                                url = castMasterUrl,
-                                type = ExtractorLinkType.M3U8
-                            ) {
-                                this.quality = Qualities.Unknown.value
-                                this.referer = cleanUrl
-                                this.headers = mapOf(
-                                    "Referer" to cleanUrl,
-                                    "User-Agent" to USER_AGENT
-                                )
-                            }
-                        )
-                        return
-                    }
-                }
-            } catch (e: Exception) {
-                // fall through to legacy check
+            if (extractXsftk(host, finalUrl, videoId, vt, callback)) {
+                return
             }
         }
 
         // 2. Legacy var video_id extractor
-        val playerScript =
-            Jsoup.parse(html).selectXpath("//script[contains(text(),'var video_id')]")
-                .html()
-        if (playerScript.isNotBlank()) {
-            val videoId = playerScript.substringAfter("var video_id = `").substringBefore("`;")
-            val m3u8LoaderUrl =
-                playerScript.substringAfter("var m3u8_loader_url = `").substringBefore("`;")
+        extractLegacy(html, finalUrl, callback)
+    }
 
-            if (videoId.isNotBlank() && m3u8LoaderUrl.isNotBlank()) {
-                val resolutions = listOf(1080, 720, 480)
-                resolutions.forEach { resolution ->
-                    callback.invoke(
-                        newExtractorLink(
-                            source = name,
-                            name = "$name ${resolution}p",
-                            url = "${m3u8LoaderUrl}/${videoId}&q=${resolution}",
-                            type = ExtractorLinkType.M3U8
-                        ) {
-                            this.quality = resolution
-                            this.referer = cleanUrl
-                            this.headers = mapOf(
-                                "Accept" to "*/*",
-                                "Referer" to cleanUrl,
-                                "User-Agent" to USER_AGENT
-                            )
-                        }
-                    )
+    private suspend fun extractXsftk(
+        host: String,
+        playerUrl: String,
+        videoId: String,
+        vt: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val encodedData = URLEncoder.encode(videoId, "UTF-8")
+        val encodedVt = URLEncoder.encode(vt, "UTF-8")
+        val apiBase = "https://$host/player/proto_api.php?data=$encodedData"
+        val playerHeaders = mapOf(
+            "Referer" to playerUrl,
+            "User-Agent" to USER_AGENT
+        )
+        val xsHeaders = playerHeaders + ("X-XS-P" to "1")
+
+        return try {
+            // The player endpoint rejects castmaster with "cast-proof" unless manifest
+            // has been requested for this vt token (mirroring XSFTK.boot initialization).
+            runCatching {
+                app.get("$apiBase&op=key&vt=$encodedVt", headers = xsHeaders)
+            }
+            app.get("$apiBase&op=manifest&vt=$encodedVt", headers = playerHeaders)
+
+            val castSignResp = app.get("$apiBase&op=castsign&vt=$encodedVt", headers = xsHeaders)
+            val castToken = castSignResp.text.trim()
+            if (!castSignResp.isSuccessful ||
+                castToken.isBlank() ||
+                castToken.contains("error", ignoreCase = true) ||
+                castToken.contains("forbidden", ignoreCase = true) ||
+                castToken.contains("403")
+            ) {
+                return false
+            }
+
+            val encodedCt = URLEncoder.encode(castToken, "UTF-8")
+            val castMasterUrl = "$apiBase&op=castmaster&vt=$encodedVt&ct=$encodedCt"
+            val masterResp = app.get(castMasterUrl, headers = playerHeaders)
+            val masterRes = masterResp.text
+            if (!masterResp.isSuccessful || !masterRes.contains("#EXT-X-STREAM-INF")) {
+                return false
+            }
+
+            var currentQuality: Int? = null
+            var pendingStream = false
+            var emitted = false
+
+            for (line in masterRes.lines()) {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+
+                if (trimmed.startsWith("#EXT-X-STREAM-INF")) {
+                    val resMatch = Regex("""RESOLUTION=\d+x(\d+)""").find(trimmed)
+                    currentQuality = resMatch?.groupValues?.get(1)?.toIntOrNull()
+                    pendingStream = true
+                } else if (pendingStream && !trimmed.startsWith("#")) {
+                    val streamUrl = resolveStreamUrl(host, playerUrl, trimmed)
+                    val qualityVal = currentQuality
+                        ?: Regex("""[?&]q=(\d+)""").find(streamUrl)?.groupValues?.get(1)?.toIntOrNull()
+                        ?: Qualities.Unknown.value
+                    val label = if (qualityVal != Qualities.Unknown.value) "$name ${qualityVal}p" else "$name Stream"
+
+                    emitM3u8Link(label, streamUrl, qualityVal, playerUrl, playerHeaders, callback)
+                    emitted = true
+                    currentQuality = null
+                    pendingStream = false
                 }
             }
+
+            if (emitted) {
+                emitM3u8Link("$name Auto", castMasterUrl, Qualities.Unknown.value, playerUrl, playerHeaders, callback)
+            }
+            emitted
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private suspend fun extractLegacy(
+        html: String,
+        playerUrl: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val playerScript = Jsoup.parse(html)
+            .selectXpath("//script[contains(text(),'var video_id')]")
+            .html()
+        if (playerScript.isBlank()) return
+
+        val videoId = playerScript.substringAfter("var video_id = `").substringBefore("`;")
+        val m3u8LoaderUrl = playerScript.substringAfter("var m3u8_loader_url = `").substringBefore("`;")
+        if (videoId.isBlank() || m3u8LoaderUrl.isBlank()) return
+
+        val headers = mapOf(
+            "Accept" to "*/*",
+            "Referer" to playerUrl,
+            "User-Agent" to USER_AGENT
+        )
+        listOf(1080, 720, 480).forEach { resolution ->
+            emitM3u8Link(
+                linkName = "$name ${resolution}p",
+                streamUrl = "$m3u8LoaderUrl/$videoId&q=$resolution",
+                qualityVal = resolution,
+                playerUrl = playerUrl,
+                headers = headers,
+                callback = callback
+            )
+        }
+    }
+
+    private suspend fun emitM3u8Link(
+        linkName: String,
+        streamUrl: String,
+        qualityVal: Int,
+        playerUrl: String,
+        headers: Map<String, String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        callback.invoke(
+            newExtractorLink(
+                source = name,
+                name = linkName,
+                url = streamUrl,
+                type = ExtractorLinkType.M3U8
+            ) {
+                this.quality = qualityVal
+                this.referer = playerUrl
+                this.headers = headers
+            }
+        )
+    }
+
+    private fun resolveStreamUrl(host: String, playerUrl: String, rawUrl: String): String {
+        return when {
+            rawUrl.startsWith("http://") || rawUrl.startsWith("https://") -> rawUrl
+            rawUrl.startsWith("//") -> "https:$rawUrl"
+            rawUrl.startsWith("/") -> "https://$host$rawUrl"
+            else -> runCatching { URI(playerUrl).resolve(rawUrl).toString() }.getOrDefault(rawUrl)
         }
     }
 }
