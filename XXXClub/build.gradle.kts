@@ -1,4 +1,4 @@
-version = 7
+version = 8
 
 cloudstream {
     description = "Stream adult torrents from XXXClub via TorrServer & BitTorrent"

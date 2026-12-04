@@ -20,7 +20,6 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class XXXClubPlugin : Plugin() {
 
     override fun load(context: Context) {
-        TorrentStreamHelper.prewarmAsync(context)
         val provider = XXXClubProvider(context)
         registerMainAPI(provider)
 

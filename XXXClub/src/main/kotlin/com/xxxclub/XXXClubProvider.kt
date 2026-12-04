@@ -298,22 +298,16 @@ class XXXClubProvider(private val pluginContext: Context? = null) : MainAPI() {
 
     override suspend fun quickSearch(query: String): List<SearchResponse>? = search(query)
 
-    private data class HtmlTorrentFile(val fileName: String, val sizeLabel: String)
-
     /**
      * Wraps torrent payload in a JSON string starting with `{"` so CloudStream's
      * MainAPI.fixUrl() does not prepend `mainUrl/` onto `magnet:?` URIs.
      */
     private fun encodePayload(
         magnetUrl: String,
-        fileId: Int? = null,
-        fileName: String? = null,
         quality: Int? = null
     ): String {
         return org.json.JSONObject().apply {
             put("magnet", magnetUrl)
-            if (fileId != null) put("fileId", fileId)
-            if (!fileName.isNullOrBlank()) put("fileName", fileName)
             if (quality != null) put("quality", quality)
         }.toString()
     }
@@ -370,21 +364,6 @@ class XXXClubProvider(private val pluginContext: Context? = null) : MainAPI() {
             }
         } else {
             magnetUrl = TorrentStreamHelper.enrichMagnetTrackers(magnetUrl, title)
-        }
-
-        // Parse HTML file list (.filestable)
-        val htmlFiles = mutableListOf<HtmlTorrentFile>()
-        val fileRows = detailsDiv.select("div.filestable ul li")
-        for (idx in 1 until fileRows.size) {
-            val spans = fileRows[idx].select("> span")
-            if (spans.size < 2) continue
-            val fname = cleanText(spans[0].text())
-            val fsize = cleanText(spans[1].text())
-            if (fname.isBlank() || fname.contains(".pad", ignoreCase = true)) continue
-            val ext = fname.substringAfterLast('.', "").lowercase()
-            if (ext in TorrentStreamHelper.VIDEO_EXTENSIONS) {
-                htmlFiles.add(HtmlTorrentFile(fname, fsize))
-            }
         }
 
         // Parse Cast & Synopsis from .description
@@ -461,74 +440,9 @@ class XXXClubProvider(private val pluginContext: Context? = null) : MainAPI() {
         if (seeders != null) tags.add("Seeds: $seeders")
 
         val qualityTag = detectQualityInt(title)
+        val loadData = if (magnetUrl.isNotBlank()) encodePayload(magnetUrl, quality = qualityTag) else ""
 
-        // Resolve via TorrServer when available to expose split scenes/packs as Episodes
-        if (magnetUrl.isNotBlank()) {
-            val session = TorrentStreamHelper.resolveTorrServerSession(
-                context = pluginContext,
-                magnetUrl = magnetUrl,
-                title = title,
-                maxWaitSeconds = 5
-            )
-
-            if (session != null && session.files.size > 1) {
-                val episodes = session.files.mapIndexed { idx, file ->
-                    val sizeStr = TorrentStreamHelper.formatFileSize(file.length)
-                    val epLabel = TorrentStreamHelper.cleanVideoDisplayName(file.path)
-                    newEpisode(encodePayload(magnetUrl, fileId = file.id, quality = qualityTag)) {
-                        this.name = if (sizeStr.isNotBlank()) "$epLabel [$sizeStr]" else epLabel
-                        this.episode = idx + 1
-                    }
-                }
-                return newTvSeriesLoadResponse(title, resolvedUrl, TvType.NSFW, episodes) {
-                    this.posterUrl = poster
-                    this.year = year
-                    this.plot = plotText
-                    this.tags = tags.distinct()
-                    this.actors = actors
-                }
-            }
-
-            if (session != null && session.files.size == 1) {
-                val singleFile = session.files.first()
-                return newMovieLoadResponse(
-                    title,
-                    resolvedUrl,
-                    TvType.NSFW,
-                    encodePayload(magnetUrl, fileId = singleFile.id, quality = qualityTag)
-                ) {
-                    this.posterUrl = poster
-                    this.year = year
-                    this.plot = plotText
-                    this.tags = tags.distinct()
-                    this.actors = actors
-                }
-            }
-
-            // Fallback to HTML .filestable when TorrServer isn't running or timed out during load()
-            val sortedHtmlFiles = htmlFiles.sortedWith { a, b ->
-                TorrentStreamHelper.naturalOrderComparator.compare(a.fileName, b.fileName)
-            }
-            if (sortedHtmlFiles.size > 1) {
-                val episodes = sortedHtmlFiles.mapIndexed { idx, hf ->
-                    val epLabel = TorrentStreamHelper.cleanVideoDisplayName(hf.fileName)
-                    newEpisode(encodePayload(magnetUrl, fileName = hf.fileName, quality = qualityTag)) {
-                        this.name = if (hf.sizeLabel.isNotBlank()) "$epLabel [${hf.sizeLabel}]" else epLabel
-                        this.episode = idx + 1
-                    }
-                }
-                return newTvSeriesLoadResponse(title, resolvedUrl, TvType.NSFW, episodes) {
-                    this.posterUrl = poster
-                    this.year = year
-                    this.plot = plotText
-                    this.tags = tags.distinct()
-                    this.actors = actors
-                }
-            }
-        }
-
-        val fallbackData = if (magnetUrl.isNotBlank()) encodePayload(magnetUrl, quality = qualityTag) else ""
-        return newMovieLoadResponse(title, resolvedUrl, TvType.NSFW, fallbackData) {
+        return newMovieLoadResponse(title, resolvedUrl, TvType.NSFW, loadData) {
             this.posterUrl = poster
             this.year = year
             this.plot = plotText
@@ -546,8 +460,6 @@ class XXXClubProvider(private val pluginContext: Context? = null) : MainAPI() {
         if (data.isBlank()) return false
 
         var rawMagnet = ""
-        var targetFileId: Int? = null
-        var targetFileName: String? = null
         var fallbackQuality = Qualities.Unknown.value
 
         val trimmedData = data.trim()
@@ -555,8 +467,6 @@ class XXXClubProvider(private val pluginContext: Context? = null) : MainAPI() {
             val json = runCatching { org.json.JSONObject(trimmedData) }.getOrNull()
             if (json != null) {
                 rawMagnet = json.optString("magnet", "")
-                if (json.has("fileId")) targetFileId = json.optInt("fileId")
-                targetFileName = json.optString("fileName").takeIf { it.isNotBlank() }
                 if (json.has("quality")) fallbackQuality = json.optInt("quality", Qualities.Unknown.value)
             }
         } else {
@@ -565,14 +475,6 @@ class XXXClubProvider(private val pluginContext: Context? = null) : MainAPI() {
                 .substringBefore("#fileName=")
                 .substringBefore("#quality=")
 
-            if (trimmedData.contains("#fileId=")) {
-                targetFileId = trimmedData.substringAfter("#fileId=").substringBefore("#").toIntOrNull()
-            }
-            if (trimmedData.contains("#fileName=")) {
-                targetFileName = TorrentStreamHelper.decodeParam(
-                    trimmedData.substringAfter("#fileName=").substringBefore("#")
-                )
-            }
             if (trimmedData.contains("#quality=")) {
                 fallbackQuality = trimmedData.substringAfter("#quality=").toIntOrNull() ?: Qualities.Unknown.value
             }
@@ -581,94 +483,17 @@ class XXXClubProvider(private val pluginContext: Context? = null) : MainAPI() {
         val cleanMagnet = TorrentStreamHelper.enrichMagnetTrackers(rawMagnet)
         if (!cleanMagnet.startsWith("magnet:", ignoreCase = true)) return false
 
-        val resolved = TorrentStreamHelper.resolveWithDiagnostics(
-            context = pluginContext,
-            magnetUrl = cleanMagnet,
-            title = "XXXClub",
-            maxWaitSeconds = 35
-        )
-        val session = resolved.session
-
-        var resolvedFileId: Int? = targetFileId
-        val matchedFiles = if (session != null && session.files.isNotEmpty()) {
-            when {
-                targetFileId != null -> session.files.filter { it.id == targetFileId }.ifEmpty { session.files }
-                targetFileName != null -> {
-                    val baseTarget = targetFileName.substringAfterLast('/')
-                    val baseNoExt = baseTarget.substringBeforeLast('.')
-                    session.files.filter {
-                        it.fileName.equals(baseTarget, ignoreCase = true) ||
-                            it.path.equals(targetFileName, ignoreCase = true) ||
-                            it.path.endsWith("/$targetFileName", ignoreCase = true) ||
-                            (baseNoExt.isNotBlank() && it.fileName.contains(baseNoExt, ignoreCase = true))
-                    }.ifEmpty { session.files }
-                }
-                else -> session.files
-            }
-        } else {
-            emptyList()
-        }
-
-        if (resolvedFileId == null && matchedFiles.isNotEmpty() && (targetFileName != null || matchedFiles.size == 1)) {
-            resolvedFileId = matchedFiles.firstOrNull()?.id
-        }
-
-        if (session == null) {
-            val err = resolved.error
-            if (err != null && err.contains("HTTP", ignoreCase = true)) {
-                throw ErrorLoadingException(err)
-            }
-        }
-
-        val magnetWithIndex = if (resolvedFileId != null) "$cleanMagnet&index=$resolvedFileId" else cleanMagnet
-        val magnetLabel = if (matchedFiles.size == 1) {
-            val f = matchedFiles.first()
-            val sizeStr = TorrentStreamHelper.formatFileSize(f.length)
-            val label = TorrentStreamHelper.cleanVideoDisplayName(f.path)
-            if (sizeStr.isNotBlank()) "Magnet • $label [$sizeStr]" else "Magnet • $label"
-        } else {
-            "Magnet (BitTorrent)"
-        }
-
         callback(
             newExtractorLink(
                 source = this.name,
-                name = magnetLabel,
-                url = magnetWithIndex,
+                name = "Magnet (BitTorrent)",
+                url = cleanMagnet,
                 type = ExtractorLinkType.MAGNET
             ) {
                 this.referer = ""
                 this.quality = fallbackQuality
             }
         )
-
-        if (session != null && matchedFiles.isNotEmpty()) {
-            for (file in matchedFiles) {
-                val streamUrl = TorrentStreamHelper.buildStreamUrl(
-                    serverUrl = session.serverUrl,
-                    fileName = file.fileName,
-                    hash = session.hash,
-                    fileId = file.id
-                )
-                val sizeStr = TorrentStreamHelper.formatFileSize(file.length)
-                val label = TorrentStreamHelper.cleanVideoDisplayName(file.path)
-                val displayName = if (sizeStr.isNotBlank()) "TorrServer • $label [$sizeStr]" else "TorrServer • $label"
-                val fileQuality = detectQualityInt(file.path).takeIf { it != Qualities.Unknown.value }
-                    ?: fallbackQuality
-
-                callback(
-                    newExtractorLink(
-                        source = this.name,
-                        name = displayName,
-                        url = streamUrl,
-                        type = ExtractorLinkType.VIDEO
-                    ) {
-                        this.referer = ""
-                        this.quality = fileQuality
-                    }
-                )
-            }
-        }
 
         return true
     }
