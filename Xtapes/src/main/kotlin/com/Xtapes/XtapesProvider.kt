@@ -8,7 +8,5 @@ import android.content.Context
 class InternetchicksProvider: Plugin() {
     override fun load(context: Context) {
         registerMainAPI(Xtapes())
-        registerExtractorAPI(Stream())
-        registerExtractorAPI(VID())
     }
 }

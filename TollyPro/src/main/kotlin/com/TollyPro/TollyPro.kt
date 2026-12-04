@@ -19,7 +19,7 @@ import java.time.Year
 class TollyPro : MainAPI() {
 
     override var mainUrl: String = runBlocking {
-        TollyProProvider.getDomains()?.Tellyhd ?: "https://tellyhd.media"
+        TollyProProvider.getDomains()?.Tellyhd ?: "https://tellyhd.im"
     }
     override var name = "TellyHD"
     override val hasMainPage= true

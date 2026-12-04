@@ -1,5 +1,5 @@
 // use an integer for version numbers
-version = 1
+version = 2
 cloudstream {
     description = "HiWEBxSERIES - 18+ Desi Web Series from Ullu, Moodx and more"
     authors = listOf("Phisher98")

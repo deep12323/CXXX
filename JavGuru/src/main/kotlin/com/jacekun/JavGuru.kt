@@ -19,33 +19,46 @@ class JavGuru : MainAPI() {
     override val hasQuickSearch = false
     override val vpnStatus = VPNStatus.MightBeNeeded
 
+    // "" = site home (latest). Category pages paginate as /category/<slug>/page/N/ (checked live).
+    override val mainPage = mainPageOf(
+        "" to "Latest JAV",
+        "category/english-subbed" to "English Subbed",
+        "category/decensored" to "Decensored",
+        "category/4k" to "4K",
+        "category/FC2" to "FC2",
+        "category/amateur" to "Amateur",
+        "category/idol" to "Idol",
+    )
+
     override suspend fun getMainPage(
         page: Int,
         request: MainPageRequest
     ): HomePageResponse {
-        val all = ArrayList<HomePageList>()
-        val url = if (page <= 1) mainUrl else "$mainUrl/page/$page/"
+        val base = if (request.data.isBlank()) mainUrl else "$mainUrl/${request.data}"
+        val url = if (page <= 1) "$base/" else "$base/page/$page/"
         val doc = app.get(url).document
 
-        val items = doc.select("main.site-main div.row, div.inside-article").mapNotNull {
+        // Cards: div.inside-article > div.imgg > a[href=/<post-id>/<slug>/] > img[alt=title]
+        val items = doc.select("div.inside-article").mapNotNull {
             val aa = it.selectFirst("div.imgg a, a") ?: return@mapNotNull null
-            val link = fixUrlNull(aa.attr("href")) ?: return@mapNotNull null
+            val link = fixUrlNull(aa.attr("href"))
+                ?.takeIf { href -> Regex("""jav\.guru/\d+/""").containsMatchIn(href) }
+                ?: return@mapNotNull null
             val img = aa.selectFirst("img")
             val name = img?.attr("alt")?.takeIf { it.isNotBlank() }
                 ?: it.selectFirst("h2, h3, a")?.text()
                 ?: return@mapNotNull null
-            val image = fixUrlNull(img?.attr("src") ?: img?.attr("data-src"))
+            val image = fixUrlNull(img?.attr("src")?.takeIf { it.isNotBlank() } ?: img?.attr("data-src"))
 
             newMovieSearchResponse(name, link, globaltvType) {
                 this.posterUrl = image
             }
         }.distinctBy { it.url }
 
-        if (items.isNotEmpty()) {
-            all.add(HomePageList("Latest JAV", items, isHorizontalImages = true))
-        }
-
-        return newHomePageResponse(all, hasNext = items.isNotEmpty())
+        return newHomePageResponse(
+            HomePageList(request.name, items, isHorizontalImages = true),
+            hasNext = items.isNotEmpty()
+        )
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -167,10 +180,30 @@ class JavGuru : MainAPI() {
             .toList()
 
         var found = false
+        // Older posts expose the hoster iframe directly instead of the base64 "iframe_url" list
+        val directIframes = Regex("""<iframe[^>]+src=["'](https?://[^"']+)["']""").findAll(pageBody)
+            .map { it.groupValues[1] }
+            .filterNot { it.contains("jav.guru") || it.contains("google") || it.contains("disqus") }
+            .toList()
+
+        directIframes.forEach { iframe ->
+            runCatching {
+                if (loadExtractor(iframe, "$mainUrl/", subtitleCallback, callback)) found = true
+            }
+        }
+
         servers.forEachIndexed { index, searcho ->
             runCatching {
-                val searchoPage = app.get(searcho, referer = "$mainUrl/").text
-                val realSrc = resolveSearcho(searchoPage) ?: return@runCatching
+                val searchoResp = app.get(searcho, referer = "$mainUrl/")
+                val searchoPage = searchoResp.text
+                // Some servers now go through an intermediate shortener / redirect page; when the
+                // token markup isn't there, follow wherever the redirect chain ended up instead.
+                val realSrc = resolveSearcho(searchoPage)
+                    ?: Regex("""(?:window\.location(?:\.href)?\s*=|location\.replace\()\s*['"](https?://[^'"]+)""")
+                        .find(searchoPage)?.groupValues?.get(1)
+                    ?: Regex("""<iframe[^>]+src=["'](https?://[^"']+)""").find(searchoPage)?.groupValues?.get(1)
+                    ?: searchoResp.url.takeIf { !it.contains("jav.guru") }
+                    ?: return@runCatching
                 val resp = app.get(realSrc, referer = searcho)
                 val embedUrl = resp.url
 
@@ -179,7 +212,12 @@ class JavGuru : MainAPI() {
                     return@runCatching
                 }
 
-                val link = extractPackedHls(resp.text, embedUrl) ?: return@runCatching
+                val link = extractPackedHls(resp.text, embedUrl)
+                if (link == null) {
+                    // Not a packed-HLS host: hand it to the regular extractors (StreamTape, Dood, Wish, Voe, ...)
+                    if (loadExtractor(embedUrl, "$mainUrl/", subtitleCallback, callback)) found = true
+                    return@runCatching
+                }
                 found = true
                 callback.invoke(
                     newExtractorLink(

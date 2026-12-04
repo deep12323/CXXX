@@ -1,8 +1,10 @@
 package com.Xtapes
 
 import com.lagradost.api.Log
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.*
 import com.google.gson.JsonParser
 
@@ -14,6 +16,16 @@ class Xtapes : MainAPI() {
     override val hasDownloadSupport   = true
     override val supportedTypes       = setOf(TvType.NSFW)
     override val vpnStatus            = VPNStatus.MightBeNeeded
+
+    private val cfKiller by lazy { CloudflareKiller() }
+
+    private suspend fun cfGetDoc(url: String, referer: String = "$mainUrl/"): Document {
+        val resp = runCatching { app.get(url, referer = referer, timeout = 20) }.getOrNull()
+        if (resp != null && resp.isSuccessful && !resp.text.contains("Just a moment", ignoreCase = true)) {
+            return resp.document
+        }
+        return app.get(url, referer = referer, interceptor = cfKiller, timeout = 60).document
+    }
 
     override val mainPage = mainPageOf(
         "porn-movies-hd" to "Latest",
@@ -35,7 +47,7 @@ class Xtapes : MainAPI() {
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val document = app.get("$mainUrl/${request.data}/page/$page/").document
+        val document = cfGetDoc("$mainUrl/${request.data}/page/$page/")
         val home     = document.select("ul.listing-videos li").mapNotNull { it.toSearchResult() }
 
         return newHomePageResponse(
@@ -61,7 +73,7 @@ class Xtapes : MainAPI() {
         val searchResponse = mutableListOf<SearchResponse>()
 
         for (i in 1..5) {
-            val document = app.get("${mainUrl}/page/$i/?s=$query").document
+            val document = cfGetDoc("${mainUrl}/page/$i/?s=$query")
 
             val results = document.select("ul.listing-videos li").mapNotNull { it.toSearchResult() }
 
@@ -78,7 +90,7 @@ class Xtapes : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val document = app.get(url).document
+        val document = cfGetDoc(url)
 
         val title       = document.selectFirst("meta[property=og:title]")?.attr("content")?.trim().toString()
         val poster      = fixUrlNull(
@@ -94,7 +106,7 @@ class Xtapes : MainAPI() {
     }
 
     override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
-        val document = app.get(data).document
+        val document = cfGetDoc(data)
         val iframes = (
             document.select("#video-code iframe, .video-embed iframe, iframe").mapNotNull { it.attr("src").takeIf { s -> s.isNotEmpty() } } +
             listOfNotNull(document.selectFirst("meta[itemprop=embedUrl]")?.attr("content"))

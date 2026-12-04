@@ -1,7 +1,9 @@
 package com.hiwebxseries
 
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.*
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 class HiWebXSeries : MainAPI() {
@@ -13,6 +15,16 @@ class HiWebXSeries : MainAPI() {
     override val hasChromecastSupport = true
     override val supportedTypes = setOf(TvType.NSFW)
     override val vpnStatus = VPNStatus.MightBeNeeded
+
+    private val cfKiller by lazy { CloudflareKiller() }
+
+    private suspend fun cfGetDoc(url: String, referer: String = "$mainUrl/"): Document {
+        val resp = runCatching { app.get(url, referer = referer, timeout = 20) }.getOrNull()
+        if (resp != null && resp.isSuccessful && !resp.text.contains("Just a moment", ignoreCase = true)) {
+            return resp.document
+        }
+        return app.get(url, referer = referer, interceptor = cfKiller, timeout = 60).document
+    }
 
     override val mainPage = mainPageOf(
         "" to "Latest",
@@ -53,7 +65,7 @@ class HiWebXSeries : MainAPI() {
             page == 1 -> "$mainUrl/${request.data}/"
             else -> "$mainUrl/${request.data}/page/$page/"
         }
-        val document = app.get(url).document
+        val document = cfGetDoc(url)
 
         val home = when (request.data) {
             "" -> document.select("li.godx-box").mapNotNull { it.toVideoResult() }
@@ -64,14 +76,14 @@ class HiWebXSeries : MainAPI() {
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList? {
-        val document = app.get("$mainUrl/search/$query").document
+        val document = cfGetDoc("$mainUrl/search/$query")
         val searchResult: List<SearchResponse> =
             document.select("li.godx-box").mapNotNull { it.toVideoResult() }
         return searchResult.toNewSearchResponseList()
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val doc = app.get(url).document
+        val doc = cfGetDoc(url)
 
         if (url.contains("/series/") || url.contains("/playlist/") ||
             url.contains("/short-film/") || url.contains("/category/")
@@ -115,7 +127,8 @@ class HiWebXSeries : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val document = app.get(data).document
+        val document = cfGetDoc(data)
+        val cfHeaders = runCatching { cfKiller.getCookieHeaders(mainUrl).toMap() }.getOrDefault(emptyMap())
         document.select("video source").mapNotNull { source ->
             val src = source.attr("src").takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val quality = source.attr("size").toIntOrNull() ?: Qualities.Unknown.value
@@ -123,6 +136,7 @@ class HiWebXSeries : MainAPI() {
             callback.invoke(
                 newExtractorLink(name, "$name ${source.attr("size")}p", src) {
                     this.referer = data
+                    this.headers = cfHeaders
                     this.quality = quality
                     this.type = ExtractorLinkType.VIDEO
                 }
